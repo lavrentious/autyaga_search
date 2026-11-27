@@ -19,6 +19,7 @@
   uv run tgsearch.py repair [<id|name>...] # mark messages deleted in Telegram, update captions, re-download lost files
   uv run tgsearch.py vk Archive.zip [--cookies vk.txt]  # photo albums + liked photos from a VK data archive
   uv run tgsearch.py serve                 # web UI on http://127.0.0.1:8000 (build it first: cd web && bun run build)
+  uv run tgsearch.py serve --no-model      # text/metadata search only, without loading the embeddings model
 """
 import argparse
 import asyncio
@@ -1205,7 +1206,7 @@ def disk_usage():
             for d in (os.scandir(media) if media.exists() else []) if d.is_dir() and d.name.lstrip("-").isdigit()}
 
 
-def serve(port):
+def serve(port, no_model=False):
     from typing import Literal
 
     import uvicorn
@@ -1221,6 +1222,8 @@ def serve(port):
                    meaning: str = "", model: str = MODEL, similar: int = 0, msg: int = 0,
                    order: Literal[ORDERS] = "new", album: str = "", page: int = 1, chat_id: str = "", source: str = "",
                    like: str = ""):  # like: id of an uploaded picture (POST /api/query-image) to find look-alikes of
+        if no_model and (meaning or similar or like):
+            raise HTTPException(400, "picture search is disabled by --no-model; restart serve without it")
         db = connect()
         limit = min(limit, 1000)
         if like:
@@ -1248,6 +1251,8 @@ def serve(port):
 
     @app.post("/api/query-image")
     async def api_query_image(request: Request):  # body: the image file as is -> {"id": …} for /api/search?like=
+        if no_model:
+            raise HTTPException(400, "picture search is disabled by --no-model; restart serve without it")
         data = await request.body()
         if len(data) > 100_000_000:
             raise HTTPException(413, "over 100 MB")
@@ -1258,10 +1263,14 @@ def serve(port):
 
     @app.get("/api/tags")
     def api_tags(images: str, model: str = MODEL):  # separate call so text search never waits for the model
+        if no_model:
+            return {}
         return tags(connect(), [int(i) for i in images.split(",") if i], model)
 
     @app.get("/api/models")
     def api_models():  # embedding models present in the index, default first
+        if no_model:
+            return []  # hides picture search controls and skips automatic tag requests in the UI
         rows = connect().execute("SELECT model, count(*) FROM emb GROUP BY model ORDER BY model != ?, 2 DESC", (MODEL,))
         return [{"name": name, "count": count} for name, count in rows]
 
@@ -1273,7 +1282,7 @@ def serve(port):
         return [{"id": cid, "name": name, "source": src, "count": count, "bytes": usage.get(cid, 0)}
                 for cid, name, src, _, count in rows]
 
-    if connect().execute("SELECT 1 FROM emb WHERE model = ? LIMIT 1", (MODEL,)).fetchone():  # warm up (~10 s)
+    if not no_model and connect().execute("SELECT 1 FROM emb WHERE model = ? LIMIT 1", (MODEL,)).fetchone():  # warm up (~10 s)
         threading.Thread(target=lambda: tags(connect(), []), daemon=True).start()  # model + tag labels
     class Media(StaticFiles):  # files browsers can't show (Safari aside) go out as JPEG, converted per request
         async def get_response(self, path, scope):
@@ -1356,7 +1365,10 @@ def main():
     v.add_argument("--retry", action="store_true", help="also try the photos whose pages showed nothing last time")
     v.add_argument("--cookies", metavar="FILE", help="cookies.txt (Netscape format) of a logged-in vk.ru session, for "
                    "liked photos logged-out pages don't show. Full account access: keep it out of this folder")
-    sub.add_parser("serve").add_argument("--port", type=int, default=8000)
+    server = sub.add_parser("serve")
+    server.add_argument("--port", type=int, default=8000)
+    server.add_argument("--no-model", action="store_true", help="text/metadata search only: skip model warmup, "
+                        "tags, meaning and picture similarity search (saves RAM)")
     a = p.parse_args()
 
     if a.cmd in (None, "help"):
@@ -1364,7 +1376,7 @@ def main():
     elif a.cmd == "login":
         login()
     elif a.cmd == "serve":
-        serve(a.port)
+        serve(a.port, a.no_model)
     elif a.cmd == "embed":
         embed(connect(), a.model)
     elif a.cmd == "dedup":

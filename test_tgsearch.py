@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["rapidfuzz", "numpy", "pillow", "pillow-heif", "imagehash", "tqdm"]
+# dependencies = ["rapidfuzz", "numpy", "pillow", "pillow-heif", "imagehash", "tqdm", "fastapi", "uvicorn", "httpx"]
 # ///
 """uv run test_tgsearch.py — checks indexing/search/dedup logic (no Telegram, no OCR, no model)."""
 import asyncio
@@ -10,13 +10,16 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import zlib
+from contextlib import redirect_stdout
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -126,6 +129,63 @@ assert paths(**early, order="old") == ["/a.jpg", "/d.jpg"]
 assert paths(**early, order="relevance") == ["/a.jpg", "/d.jpg"]
 assert search(db, text="пароль", min_score=80)[0][0] == "2025-08-01 10:00"  # sent twice: dated by newest appearance
 assert search(db, text="пароль", min_score=80, order="old")[0][0] == "2024-03-01 10:00"
+
+
+# text-only CLI and server: even an index with embeddings must not load a model, including through API calls
+with tempfile.TemporaryDirectory() as d:
+    from fastapi.testclient import TestClient
+
+    root = Path(d)
+    (root / "media/1").mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(root / "media/1/1.jpg")
+    index = root / "test.db"
+    fixture = connect(index)
+    add(fixture, 1, "sample", 1, "2025-01-01 10:00", "sample", "sample caption", "sample text", "media/1/1.jpg")
+    fixture.execute("INSERT INTO emb VALUES (?, 1, ?)", (tgsearch.MODEL, np.array([1, 0, 0], np.float16).tobytes()))
+    fixture.commit()
+    fixture.close()
+    with (patch.object(tgsearch, "HERE", root), patch.object(tgsearch, "connect", lambda: connect(index)),
+          patch.object(tgsearch, "load_model", side_effect=AssertionError("loaded a model")),
+          patch.object(tgsearch, "encode", side_effect=AssertionError("encoded a query")),
+          patch.object(tgsearch, "tags", side_effect=AssertionError("generated tags"))):
+        for args in (["search", "sample"], ["search", "sample", "--exact"], ["search", "--similar", "1"]):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["tgsearch.py", *args]), redirect_stdout(output):
+                tgsearch.main()
+            assert "#1 " in output.getvalue(), output.getvalue()
+        with (patch("uvicorn.run") as run,
+              patch.object(sys, "argv", ["tgsearch.py", "serve", "--no-model", "--port", "8123"]),
+              patch.object(tgsearch.threading.Thread, "start", side_effect=AssertionError("started model warmup"))):
+            tgsearch.main()
+        assert run.call_args.kwargs == {"host": "127.0.0.1", "port": 8123}
+        with TestClient(run.call_args.args[0]) as client:
+            assert client.get("/api/models").json() == []
+            assert client.get("/api/tags", params={"images": "1"}).json() == {}
+            for params in ({"q": "sample"}, {"ocr": "sample", "exact": True}, {"caption": "caption"},
+                           {"chat_id": "1", "source": "telegram", "order": "old"}):
+                response = client.get("/api/search", params=params)
+                assert response.status_code == 200, response.text
+                assert response.json()["total"] == 1 and response.json()["hits"][0]["image_id"] == 1
+            assert client.get("/api/search", params={"q": "sample", "page": 2, "limit": 1}).json() == {"total": 1, "hits": []}
+            assert client.get("/api/chats").json()[0]["id"] == 1
+            assert client.get("/media/1/1.jpg").status_code == 200
+            for params in ({"meaning": "sample"}, {"similar": 1}, {"like": "0" * 16}):
+                response = client.get("/api/search", params=params)
+                assert response.status_code == 400 and "--no-model" in response.json()["detail"]
+            response = client.post("/api/query-image", content=b"unused")
+            assert response.status_code == 400 and "--no-model" in response.json()["detail"]
+    # Default serve still warms up, advertises indexed models and serves tags.
+    with (patch.object(tgsearch, "HERE", root), patch.object(tgsearch, "connect", lambda: connect(index)),
+          patch("uvicorn.run") as run, patch.object(tgsearch, "tags", return_value={1: ["sample"]}) as model_tags):
+        with patch.object(tgsearch.threading, "Thread") as warmup:
+            tgsearch.serve(8000)
+            warmup.return_value.start.assert_called_once()
+        with TestClient(run.call_args.args[0]) as client:
+            assert client.get("/api/models").json() == [{"name": tgsearch.MODEL, "count": 1}]
+            assert client.get("/api/tags", params={"images": "1"}).json() == {"1": ["sample"]}
+            model_tags.assert_called_once()
+            assert client.get("/api/search", params={"similar": 1}).json()["total"] == 1
+    assert "torch" not in sys.modules and "transformers" not in sys.modules
 
 
 # search by meaning (encoder faked: vectors are hand-made, so ranking is known)

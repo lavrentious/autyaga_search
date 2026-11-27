@@ -29,6 +29,7 @@ uv run tgsearch.py dedup                          # merge copies of a picture al
 uv run --env-file .env tgsearch.py repair [<id|name>...] [--missing]  # check indexed messages against Telegram (see below)
 uv run tgsearch.py vk Archive.zip [--cookies vk.txt] [--retry]  # VK albums + liked photos from its data archive
 uv run tgsearch.py serve [--port 8000]            # web UI + API on http://127.0.0.1:8000 (localhost only)
+uv run tgsearch.py serve --no-model              # text/metadata search only, no embeddings model in RAM
 uv run tgsearch.py help [command]                 # also shown when run without arguments
 uv run test_tgsearch.py                           # logic self-check (no Telegram/OCR needed)
 ```
@@ -39,6 +40,11 @@ default** (typos/OCR errors, score shown); `--exact` for indexed substring match
 (default 80; lower = looser; 3-letter fuzzy queries are noisy, use `--exact` for those). `--from`, `--chat` are
 exact substring filters; `--source telegram|vk` (repeatable; UI: source chips, none picked = all); `--after`/`--before`
 take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview. Each hit prints a message link (see below).
+
+Plain CLI text search already skips the embeddings model: no extra flag is needed when omitting `--meaning`,
+`--tags` and `--similar FILE` (`--similar ID` uses stored vectors). For the web UI, `serve --no-model` skips
+startup warmup and automatic tags, hides picture-search controls, and rejects Meaning, Similar and uploaded-image
+search requests. Text (OCR/captions), metadata filters, sorting and pagination remain available.
 
 ## Files
 
@@ -244,8 +250,8 @@ take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview. Each
   per-photo commits and an 8 s write transaction, median 0.15 s vs 0.14 s idle. In the default rollback mode
   it also never errored (5 s busy wait), but readers and writers took turns: ~6× fewer searches/s.
 - Don't run two Telegram commands (`chats`/`sync`/`login`) at once: they share `tgsearch.session` (SQLite lock).
-- CLI commands that need the model (`--meaning`, `--similar`, `--tags`) load it each run (~10–20 s); `serve`
-  keeps it loaded.
+- CLI searches that need the model (`--meaning`, `--similar FILE`, `--tags`) load it each run (~10–20 s);
+  plain text search and `--similar ID` don't load it. `serve` keeps it loaded unless started with `--no-model`.
 - **Chat names aren't unique**: a basic group upgraded to a supergroup (Telegram does it when the group grows
   or gets certain settings) leaves the old group deactivated (shown as deleted, old history) and continues under
   a new `-100…` id, same name. The UI chat filter is by id (`chat_id`; duplicate names show their id); the CLI's
