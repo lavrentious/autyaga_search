@@ -5,8 +5,11 @@
 import asyncio
 import io
 import json
+import os
+import shutil
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import time
 import urllib.error
@@ -351,6 +354,78 @@ with tempfile.TemporaryDirectory() as d:
     asked.clear()
     tgsearch.repair(FakeTelegram(), r, [SimpleNamespace(id=5, name="Новое имя")], missing_only=True)
     assert asked == [1, 2] and fetched == [2, 2] and Path(f"{d}/media/5/2.jpg").exists()
+
+# unindex chat 5. Its pictures: A only there; B also in chats 6 and 7 (its file moves to chat 6's folder, named after its
+# oldest appearance left, a leftover file holding that name); C also in chat 6, saved from there (stays put); D only
+# there but stored in another folder; E only there, stored outside the folder (untouched); F also in chat 6, file missing
+with tempfile.TemporaryDirectory() as d:
+    here = tgsearch.HERE = Path(d, "here")
+    m = here / "media"
+    for path, data in {m / "5/1.jpg": b"A", m / "5/2.jpg": b"B", m / "6/3.jpg": b"C", m / "6/9.jpg": b"leftover",
+                       m / "8/x.jpg": b"D", Path(d, "out/e.jpg"): b"E"}.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    binned = {}
+
+    def fake_trash(p):  # what went to the Trash: a folder (its files) or a file (None)
+        p = Path(p)
+        binned[p.relative_to(m).as_posix()] = sorted(f.name for f in p.iterdir()) if p.is_dir() else None
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+    tgsearch.trash = fake_trash
+    u = connect(":memory:")
+    add(u, 5, "Уходит", 1, "2024-01-01 00:00", "s", "", "alpha", m / "5/1.jpg")  # A = image 1
+    add(u, 5, "Уходит", 2, "2024-01-02 00:00", "s", "", "bravo", m / "5/2.jpg")  # B = 2
+    add(u, 7, "Другой", 4, "2024-03-01 00:00", "s", "", "bravo", None, image=2)
+    add(u, 6, "Ёлки", 9, "2024-02-01 00:00", "s", "", "bravo", None, image=2)  # B's oldest appearance left
+    add(u, 6, "Ёлки", 3, "2024-01-03 00:00", "s", "", "charlie", m / "6/3.jpg")  # C = 3
+    add(u, 5, "Уходит", 3, "2024-01-04 00:00", "s", "", "charlie", None, image=3)
+    add(u, 5, "Уходит", 4, "2024-01-05 00:00", "s", "", "delta", m / "8/x.jpg")  # D = 4
+    add(u, 5, "Уходит", 5, "2024-01-06 00:00", "s", "", "echo", Path(d, "out/e.jpg"))  # E = 5
+    add(u, 5, "Уходит", 6, "2024-01-07 00:00", "s", "", "foxtrot", m / "5/6.jpg")  # F = 6
+    add(u, 6, "Ёлки", 10, "2024-01-08 00:00", "s", "", "foxtrot", None, image=6)
+    add(u, 6, "Ёлки 2", 11, "2024-05-01 00:00", "s", "", "charlie", None, image=3)  # chat 6, renamed since
+    u.executemany("INSERT INTO emb VALUES (?, ?, x'00')", [(mo, i) for mo in ("m", "m2") for i in range(1, 7)])
+    u.executemany("INSERT INTO albums VALUES (?, ?, NULL)", [(5, 1), (5, 2), (6, 9)])
+    u.executemany("INSERT INTO deleted VALUES (?, ?)", [(5, 3), (6, 3)])
+    u.executemany("INSERT INTO files_scanned VALUES (?)", [(5,), (6,)])
+    u.commit()
+    # chats by id or exact name (any it had; ё == е), with the latest name
+    assert tgsearch.indexed_chats(u, ["Ёлки", "7", "ёлки", "8"]) == {6: "Елки 2", 7: "Другой"}
+    tgsearch.input = lambda prompt: "n"
+    assert not tgsearch.confirm_unindex(u, {5: "Уходит"})
+    tgsearch.input = lambda prompt: "y"
+    assert tgsearch.confirm_unindex(u, {5: "Уходит"})
+    del tgsearch.input
+    assert tgsearch.unindex(u, [5]) == (3, 3, 2)  # A, D, E gone; B, C, F kept; A's and D's bytes trashed
+    assert {c for (c,) in u.execute("SELECT chat_id FROM media")} == {6, 7}
+    assert u.execute("SELECT id, path FROM images ORDER BY id").fetchall() == [
+        (2, "media/6/9-2.jpg"), (3, "media/6/3.jpg"), (6, "media/6/10.jpg")]  # F's: `repair` downloads it there
+    assert (m / "6/9-2.jpg").read_bytes() == b"B" and (m / "6/9.jpg").read_bytes() == b"leftover"
+    assert not (m / "5").exists() and not (m / "6/10.jpg").exists() and Path(d, "out/e.jpg").exists()
+    assert binned == {"5": ["1.jpg"], "8/x.jpg": None}  # B's old name was not in the Trash: no copy of a kept picture
+    assert u.execute("SELECT DISTINCT image FROM emb ORDER BY 1").fetchall() == [(2,), (3,), (6,)]
+    assert [u.execute(f"SELECT chat_id FROM {t}").fetchall() for t in ("albums", "deleted", "files_scanned")] == [[(6,)]] * 3
+    assert [r[3] for r in search(u, chat_ids=[6], order="old")] == ["media/6/3.jpg", "media/6/10.jpg", "media/6/9-2.jpg"]
+    assert search(u, text="alpha") == [] and len(search(u, text="bravo")) == 1
+    assert tgsearch.unindex(u, [5]) == (0, 0, 0)  # again: nothing left
+
+# the chat picker's ctrl-x marks (fzf runs pick.sh): indexed chats only, toggled; the header lists them; with some
+# marked and nothing TAB-selected, ENTER doesn't return (= sync) the chat under the cursor
+with tempfile.TemporaryDirectory() as d:
+    Path(d, "pick.sh").write_text(tgsearch.PICK_SH)
+    marks = Path(d, "marks")
+    marks.touch()
+    sh = lambda *a, n=0: subprocess.run(["sh", f"{d}/pick.sh", marks, *a], capture_output=True, text=True, check=True,
+                                        env={**os.environ, "FZF_SELECT_COUNT": str(n)}).stdout
+    a, b = "Работа 'x' $(oops)\t-100123\t✓ 5 indexed", "Мама\t42\t✓ 1 indexed"
+    for line in (a, b, "Новый\t7"):
+        sh("toggle", line)
+    assert marks.read_text().splitlines() == [a, b]
+    assert sh("header", "keys") == "keys\nun-index: Работа 'x' $(oops), Мама"
+    assert sh("enter") == "become(true)\n" and sh("enter", n=1) == "accept\n"
+    sh("toggle", a)
+    sh("toggle", b)
+    assert marks.read_text() == "" and sh("header", "keys") == "keys" and sh("enter") == "accept\n"
 
 # vk: an archive's saved photos (image links; one expired) and likes (bare links: each photo's page is read), against
 # a fake VK. Pictures a/b/c; the liked -5_7 is picture a again, -5_8's page shows nothing.

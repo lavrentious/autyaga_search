@@ -12,9 +12,10 @@ images, captions, metadata, and eventually by meaning (AI tags / embeddings), in
 ```sh
 # TG_API_ID / TG_API_HASH from https://my.telegram.org -> API development tools
 uv run --env-file .env tgsearch.py login          # QR login, once
-uv run --env-file .env tgsearch.py chats          # fzf picker: type to filter, TAB multi-select, ENTER syncs
+uv run --env-file .env tgsearch.py chats          # fzf picker: type to filter, TAB select to sync, ctrl-x mark to un-index, ENTER go
 uv run --env-file .env tgsearch.py sync <id|name>...   # same, non-interactive (exact name or id from picker)
 uv run --env-file .env tgsearch.py sync                # refresh: every chat already indexed, new photos only
+uv run tgsearch.py unindex <id|name>... [--yes]        # take chats out of the index (see below); no Telegram needed
 uv run tgsearch.py search "пароль от wifi" --from вася --chat работа --after 2024-01-01 --open
 uv run tgsearch.py search --meaning "собака в снегу"   # by what's in the picture (embeddings)
 uv run tgsearch.py search "кот" --meaning "мем"         # combined: text filters, meaning ranks
@@ -91,6 +92,18 @@ take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview. Each
 - **Chat selection**: `chats` streams `iter_dialogs()` into fzf (via `iterfzf`, which bundles the fzf binary),
   so the list appears while pages still load and picking early stops further fetching. Already-indexed chats
   show `✓ N indexed`. `sync` resolves ids/exact names and stops iterating dialogs once all are found.
+  ctrl-x marks an indexed chat to un-index (again = unmark; listed in the header): fzf has one selection only, so
+  the marks are a file its bound commands keep (`PICK_SH`, POSIX sh). ENTER un-indexes the marked chats (after a
+  y/N), then syncs the TAB-selected ones: a chat with both is re-indexed from scratch. With chats marked and none
+  TAB-selected, ENTER doesn't sync the one under the cursor (fzf's default for an empty selection).
+- **Un-index** (`unindex`, or ctrl-x in `chats`): a chat's appearances go, with its `albums`/`deleted`/
+  `files_scanned` rows; pictures sent nowhere else go too (`images`, `emb`), their files to the Trash: the chat's
+  `media/<chat_id>/` folder as a whole (Finder "Put Back" restores it). A picture also sent in another chat stays;
+  if its file was saved under the removed chat, it moves to `media/<other chat>/<its oldest msg_id there>.<ext>`
+  (else re-syncing the removed chat would download over it, then delete it as a copy). Files are hard-linked to
+  the new place before the commit, the old names go after it: the index never points at a missing file.
+  Files outside `media/` are never touched. `unindex` takes ids or exact names as indexed (no Telegram: works
+  for chats you left, which `chats` can't list, and VK albums); asks first unless `--yes`.
 - **OCR**: `ocrmac` → Apple Vision, `accurate` mode, `["ru-RU", "en-US"]` (Russian is unavailable in `fast`
   mode). Recognized lines joined with spaces so phrases can match across line breaks. OCR failure on one
   image stores empty text instead of blocking resume.
@@ -278,6 +291,11 @@ take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview. Each
   (23.3k vectors): the original file ranks itself first (0.997, re-saved as JPEG), a cropped + shrunk +
   re-compressed copy finds its original first (0.72 vs 0.60); repeat searches 0.7 s (vector cached). In a
   browser: button, paste, drop overlay, Back, close; plain-text paste untouched.
+- **2026-11-19**: Un-index chats: `unindex <id|name>...` and ctrl-x in the `chats` picker (TAB + ctrl-x on one
+  chat = re-index from scratch). Verified: logic tests, the real fzf driven by keystrokes in a pty (8 cases: marks,
+  unmark, not-indexed chats ignored, ENTER with marks only, while dialogs still load, ESC, names with quotes),
+  and on a copy of the real index: the biggest chat (6.3k appearances) in 0.6 s, 4.6k pictures removed, 1.3k kept
+  (274 files to move), no orphan pictures or vectors left.
 - **2026-10-10**: Default sort = best match when searching (Newest when just browsing); an explicit choice wins.
 - **2026-10-10**: Fixed: UI crashed when two indexed chats share a name (group → supergroup upgrade); chat
   filter now by id. Initial git commit.

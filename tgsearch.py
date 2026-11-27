@@ -7,8 +7,9 @@
 
   export TG_API_ID=... TG_API_HASH=...   # from https://my.telegram.org -> API development tools
   uv run tgsearch.py login                 # QR login, once (login codes often never arrive for API apps)
-  uv run tgsearch.py chats                 # pick chats in fzf (multi-select), then sync them
+  uv run tgsearch.py chats                 # pick chats in fzf: TAB to sync, ctrl-x to un-index
   uv run tgsearch.py sync <id|name>...     # download + OCR new photos/image files (resumable)
+  uv run tgsearch.py unindex <id|name>...  # take chats out of the index (pictures only there + files: to the Trash)
   uv run tgsearch.py sync                  # same for every chat already indexed
   uv run tgsearch.py search "пароль" --from Вася --after 2024-01-01 --open
   uv run tgsearch.py search --meaning "собака в снегу"   # by what's in the picture (embeddings)
@@ -29,8 +30,11 @@ import json
 import mimetypes
 import os
 import re
+import shlex
+import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -542,11 +546,11 @@ def find_copy(pics, path, text, h):
 
 
 def trash(path):
-    """Move to the macOS Trash (Finder's "Put Back" works); plain delete where that's unavailable."""
+    """Move a file or folder to the macOS Trash (Finder's "Put Back" works); plain delete where that's unavailable."""
     try:
         from Foundation import NSURL, NSFileManager
     except ImportError:
-        return Path(path).unlink(missing_ok=True)
+        return shutil.rmtree(path) if Path(path).is_dir() else Path(path).unlink(missing_ok=True)
     NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(NSURL.fileURLWithPath_(str(path)), None, None)
 
 
@@ -610,6 +614,96 @@ def dedup(db):
           f"{size / 1e6:.1f} MB moved to the Trash")
 
 
+def indexed_chats(db, targets):
+    """{chat id: its latest name} of the indexed chats with these ids or exact names (a name can be several chats,
+    e.g. a group and the supergroup it became)."""
+    rows = db.execute("SELECT chat_id, chat FROM media GROUP BY chat_id, chat ORDER BY max(date)").fetchall()
+    found = set()
+    for t in targets:
+        if not (hits := {cid for cid, name in rows if str(cid) == t or name == norm(t)}):
+            print("not indexed:", t)
+        found |= hits
+    return {cid: name for cid, name in rows if cid in found}  # newer rows come later: their name wins
+
+
+def confirm_unindex(db, chats, again=(), yes=False):
+    """Show what un-indexing `chats` ({id: name}) takes; True = go ahead (asked unless `yes`). again: ids synced
+    right after (from scratch)."""
+    counts = dict(db.execute(f"SELECT chat_id, count(*) FROM media WHERE chat_id IN ({','.join('?' * len(chats))})"
+                             " GROUP BY chat_id", list(chats)))
+    usage = disk_usage()
+    print("== un-index (pictures sent nowhere else go too, their files to the Trash):")
+    for cid, name in chats.items():
+        print(f"  {name} ({cid}): {counts.get(cid, 0)} indexed, {usage.get(cid, 0) / 1e6:.1f} MB in media/{cid}/"
+              + ", then synced again from scratch" * (cid in again))
+    if yes:
+        return True
+    try:
+        return input("go ahead? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:  # no terminal to ask in
+        return False
+
+
+def unindex(db, chat_ids):
+    """Take chats out of the index: their appearances, album info, deleted marks and sync state go, and so do the
+    pictures sent nowhere else (rows, vectors, files: to the Trash, a chat's media/<chat_id>/ folder as a whole).
+    A picture also sent elsewhere stays; if its file was saved under one of these chats, it moves to the folder of
+    a chat it stays in (re-syncing this chat would download over it otherwise, then drop it as a copy).
+    -> (pictures removed, pictures kept, bytes moved to the Trash)"""
+    ids = set(chat_ids)
+    media = HERE / "media"
+    folders = [media / str(c) for c in ids]
+    inside = lambda path, folder: str(path).startswith(f"{folder}{os.sep}")
+    rows = db.execute("SELECT image, chat_id, msg_id FROM media ORDER BY date").fetchall()
+    mine = {img for img, cid, _ in rows if cid in ids}
+    stays = {}  # of those pictures, the ones sent elsewhere too -> their oldest appearance there
+    for img, cid, mid in rows:
+        if img in mine and cid not in ids:
+            stays.setdefault(img, (cid, mid))
+    gone = mine - stays.keys()
+    paths = {i: file(p) for i, p in db.execute("SELECT id, path FROM images") if i in mine}
+    moved = {}  # image -> (old file, new file)
+    for img, (cid, mid) in stays.items():
+        old = paths[img]
+        if not any(inside(old, f) for f in folders):
+            continue
+        new = media / str(cid) / f"{mid}{old.suffix}"
+        n = 1
+        while new.exists():  # a leftover (an interrupted download): keep it, pick another name
+            n += 1
+            new = new.with_name(f"{mid}-{n}{old.suffix}")
+        if old.exists():  # missing files just get the new path, `repair` downloads them there
+            new.parent.mkdir(parents=True, exist_ok=True)
+            try:  # a second name for now: the file is at both until the index points at the new one
+                os.link(old, new)
+            except OSError:  # file system without hard links
+                shutil.copy2(old, new)
+        moved[img] = old, new
+    models = [m for (m,) in db.execute("SELECT DISTINCT model FROM emb")]
+    with db:
+        db.executemany("UPDATE images SET path = ? WHERE id = ?", [(rel(new), i) for i, (_, new) in moved.items()])
+        for table in ("media", "albums", "deleted", "files_scanned"):
+            db.execute(f"DELETE FROM {table} WHERE chat_id IN ({','.join('?' * len(ids))})", list(ids))
+        db.executemany("DELETE FROM emb WHERE model = ? AND image = ?", [(m, i) for m in models for i in gone])  # by key
+        db.executemany("DELETE FROM images WHERE id = ?", [(i,) for i in gone])
+    # files only after the commit: the index never points at a trashed one
+    for old, _ in moved.values():
+        old.unlink(missing_ok=True)  # the old name only, the file lives on under the new one
+    held = [str(file(p)) for (p,) in db.execute("SELECT path FROM images")]
+    trashed = 0
+    for folder in folders:  # whole, unless (oddly) a picture of another chat is stored in it
+        if folder.is_dir() and not any(inside(h, folder) for h in held):
+            trashed += sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+            trash(folder)
+    for img in gone:  # files of theirs elsewhere; nothing outside media/ is touched
+        if inside(p := paths[img], media) and p.is_file():
+            trashed += p.stat().st_size
+            trash(p)
+    print(f"  done: {len(gone)} pictures removed ({trashed / 1e6:.1f} MB moved to the Trash), {len(stays)} kept: "
+          f"sent in other chats too" + (f" ({len(moved)} of them moved to another chat's folder)" if moved else ""))
+    return len(gone), len(stays), trashed
+
+
 def client():
     import logging
     from telethon.sync import TelegramClient
@@ -658,7 +752,26 @@ def find(tg, targets):
     print("not found:", ", ".join(targets))
 
 
+# fzf's side of the chat picker, which has one selection (TAB) only: `sh pick.sh MARKS toggle LINE | header TEXT |
+# enter`, MARKS = a file of the lines marked with ctrl-x (to un-index)
+PICK_SH = r"""f=$1 tab=$(printf '\t')
+case $2 in
+toggle)  # mark / unmark the line under the cursor; indexed chats only
+    case $3 in *"$tab✓ "*) ;; *) exit 0 ;; esac
+    if grep -qxF -- "$3" "$f"; then grep -vxF -- "$3" "$f" > "$f.new"; mv "$f.new" "$f"
+    else printf '%s\n' "$3" >> "$f"; fi ;;
+header)
+    printf '%s' "$3"
+    if [ -s "$f" ]; then printf '\nun-index: '; awk -F "$tab" '{ printf "%s%s", (NR > 1 ? ", " : ""), $1 }' "$f"; fi ;;
+enter)  # nothing TAB-selected: fzf would return the line under the cursor -> sync it, unless chats are marked
+    if [ "$FZF_SELECT_COUNT" -eq 0 ] && [ -s "$f" ]; then echo 'become(true)'; else echo accept; fi ;;
+esac
+"""
+
+
 def pick(tg, db):
+    """Chats picked in fzf -> (dialogs to sync, dialogs to un-index): TAB selects, ctrl-x marks indexed ones (both
+    on one chat = re-index it from scratch). ENTER alone syncs the chat under the cursor, unless some are marked."""
     from iterfzf import iterfzf
 
     done = dict(db.execute("SELECT chat_id, count(*) FROM media GROUP BY chat_id"))
@@ -670,11 +783,21 @@ def pick(tg, db):
             seen[line] = d
             yield line
 
-    try:
-        picked = iterfzf(lines(), multi=True, header="type to filter · TAB select · ENTER sync · ESC quit")
-    except KeyboardInterrupt:  # iterfzf raises it on ESC
-        return []
-    return [seen[line] for line in picked or []]
+    keys = "type to filter · TAB select to sync · ctrl-x mark to un-index · ENTER go · ESC quit"
+    with tempfile.TemporaryDirectory() as tmp:
+        marks, script = Path(tmp, "marks"), Path(tmp, "pick.sh")
+        marks.touch()
+        script.write_text(PICK_SH)
+        sh = f"sh {shlex.quote(str(script))} {shlex.quote(str(marks))}"
+        try:
+            picked = iterfzf(lines(), multi=True, header=keys, __extra__=[
+                "--with-shell=sh -c",  # the commands below are POSIX sh, whatever $SHELL is
+                f"--bind=ctrl-x:execute-silent({sh} toggle {{}})+transform-header({sh} header {shlex.quote(keys)})+down",
+                f"--bind=enter:transform({sh} enter)"])
+        except KeyboardInterrupt:  # iterfzf raises it on ESC
+            return [], []
+        drop = [seen[line] for line in marks.read_text().splitlines() if line in seen]
+    return [seen[line] for line in picked or []], drop
 
 
 def analyze(path):
@@ -1185,11 +1308,17 @@ def picture(arg):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("help").add_argument("topic", nargs="?", choices=["login", "chats", "sync", "search", "embed", "dedup", "repair", "vk", "serve"])
+    sub.add_parser("help").add_argument("topic", nargs="?", choices=["login", "chats", "sync", "unindex", "search", "embed",
+                                                                     "dedup", "repair", "vk", "serve"])
     sub.add_parser("login")
-    sub.add_parser("chats")
+    sub.add_parser("chats", help="pick chats in fzf: TAB selects chats to sync, ctrl-x marks indexed ones to un-index "
+                   "(both = re-index from scratch); ENTER goes")
     sub.add_parser("sync").add_argument("chat", nargs="*", help="dialog id or exact name; none = every chat "
                                         "already indexed (fetches what's new since its last sync)")
+    u = sub.add_parser("unindex", help="take chats out of the index: their rows go, and so do the pictures sent nowhere "
+                       "else, files to the Trash (no Telegram needed: works for chats you left and VK albums too)")
+    u.add_argument("chat", nargs="+", help="chat id or exact name, as indexed (ids: `chats`, or the web UI's chat filter)")
+    u.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     s = sub.add_parser("search")
     s.add_argument("text", nargs="?", help="text in the picture (OCR) or in the message")
     s.add_argument("--ocr", metavar="TEXT", help="text in the picture only")
@@ -1242,10 +1371,17 @@ def main():
         dedup(connect())
     elif a.cmd == "vk":
         vk_import(connect(), a.archive, a.cookies, a.retry)
+    elif a.cmd == "unindex":
+        db = connect()
+        if (chats := indexed_chats(db, a.chat)) and confirm_unindex(db, chats, yes=a.yes):
+            unindex(db, chats)
     elif a.cmd == "chats":
         db = connect()
         with client() as tg:
-            sync(tg, db, pick(tg, db))
+            picked, drop = pick(tg, db)
+            if drop and confirm_unindex(db, {d.id: d.name for d in drop}, {d.id for d in picked}):
+                unindex(db, [d.id for d in drop])  # first: a chat picked for both is then synced from scratch
+            sync(tg, db, picked)
     elif a.cmd in ("sync", "repair"):
         db = connect()
         targets = a.chat or [str(c) for (c,) in db.execute(
