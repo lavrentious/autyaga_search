@@ -153,6 +153,15 @@ with tempfile.TemporaryDirectory() as d:
             with patch.object(sys, "argv", ["tgsearch.py", *args]), redirect_stdout(output):
                 tgsearch.main()
             assert "#1 " in output.getvalue(), output.getvalue()
+        # --copy: the first hit's file; no hits: the clipboard is left alone
+        with (patch.object(tgsearch, "copy_image") as copy_image, redirect_stdout(io.StringIO()),
+              patch.object(sys, "argv", ["tgsearch.py", "search", "sample", "--copy"])):
+            tgsearch.main()
+            assert copy_image.call_args.args == (root / "media/1/1.jpg",)
+            copy_image.reset_mock()
+            with patch.object(sys, "argv", ["tgsearch.py", "search", "no such text", "--copy"]):
+                tgsearch.main()
+            assert not copy_image.called
         with (patch("uvicorn.run") as run,
               patch.object(sys, "argv", ["tgsearch.py", "serve", "--no-model", "--port", "8123"]),
               patch.object(tgsearch.threading.Thread, "start", side_effect=AssertionError("started model warmup"))):
@@ -187,6 +196,44 @@ with tempfile.TemporaryDirectory() as d:
             assert client.get("/api/search", params={"similar": 1}).json()["total"] == 1
     assert "torch" not in sys.modules and "transformers" not in sys.modules
 
+# copying a picture to the clipboard: any format goes as PNG (upright, alpha kept), a GIF as it is, animation
+# included; a file that's gone, or a system without a clipboard tool, is a clear message (the platform call is
+# faked: the real clipboard stays untouched)
+with tempfile.TemporaryDirectory() as c:
+    Image.new("RGBA", (8, 8), (1, 2, 3, 0)).save(f"{c}/a.png")
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.new("RGB", (4, 2)).save(f"{c}/b.jpg", exif=exif)
+    frames = []
+    for i in (0, 1):  # two different frames: an animated GIF
+        frame = Image.new("RGB", (8, 8), (255 * i, 0, 0))
+        ImageDraw.Draw(frame).rectangle((4 * i, 0, 3 + 4 * i, 7), fill=(0, 255, 0))
+        frames.append(frame)
+    frames[0].save(f"{c}/c.gif", save_all=True, append_images=frames[1:])
+    sent = []
+    with (patch.object(tgsearch.sys, "platform", "linux"), patch.object(tgsearch.shutil, "which", return_value="/bin/wl-copy") as which,
+          patch.object(tgsearch.subprocess, "run", side_effect=lambda cmd, **kw: sent.append((cmd, kw["input"])))):
+        for name in ("a.png", "b.jpg", "c.gif"):
+            tgsearch.copy_image(f"{c}/{name}")
+        assert [cmd for cmd, _ in sent] == [["wl-copy", "--type", t] for t in ("image/png", "image/png", "image/gif")]
+        a, b, gif = (Image.open(io.BytesIO(data)) for _, data in sent)
+        assert a.mode == "RGBA" and a.getpixel((0, 0))[3] == 0  # alpha kept
+        assert b.size == (2, 4)  # EXIF orientation applied: upright
+        assert gif.n_frames == 2 and sent[2][1] == Path(f"{c}/c.gif").read_bytes()  # as it is
+        which.side_effect = lambda tool: "/usr/bin/xclip" if tool == "xclip" else None  # X11: xclip, no wl-copy
+        tgsearch.copy_image(f"{c}/a.png")
+        assert sent[-1][0] == ["xclip", "-selection", "clipboard", "-t", "image/png"]
+        try:
+            tgsearch.copy_image(f"{c}/gone.jpg")
+            assert False
+        except SystemExit as e:
+            assert "couldn't read" in str(e)
+        which.side_effect, which.return_value = None, None  # no clipboard tool on this system
+        try:
+            tgsearch.copy_image(f"{c}/a.png")
+            assert False
+        except SystemExit as e:
+            assert "wl-copy" in str(e)
 
 # search by meaning (encoder faked: vectors are hand-made, so ranking is known)
 def vec(*xs):

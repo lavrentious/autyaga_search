@@ -35,6 +35,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -553,6 +554,37 @@ def trash(path):
     except ImportError:
         return shutil.rmtree(path) if Path(path).is_dir() else Path(path).unlink(missing_ok=True)
     NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(NSURL.fileURLWithPath_(str(path)), None, None)
+
+
+def copy_image(path):
+    """Put a picture on the clipboard as the picture itself (not its path), whatever its file format: upright, alpha
+    kept, as PNG; GIFs go as they are, animation included. macOS: the system pasteboard (PyObjC, here through
+    ocrmac); Linux: wl-copy (Wayland) or xclip (X11)."""
+    from PIL import ImageOps
+
+    try:
+        img = open_image(path)
+        if img.format == "GIF":
+            data, kind = Path(path).read_bytes(), "gif"
+        else:
+            buf = io.BytesIO()
+            ImageOps.exif_transpose(img).convert("RGBA").save(buf, "PNG")
+            data, kind = buf.getvalue(), "png"
+    except OSError as e:  # not on disk any more (`repair --missing` fetches it again), or unreadable
+        raise SystemExit(f"couldn't read {path}: {e}") from None
+    if sys.platform == "darwin":
+        from AppKit import NSPasteboard
+        from Foundation import NSData
+
+        board = NSPasteboard.generalPasteboard()
+        board.clearContents()
+        board.setData_forType_(NSData.dataWithBytes_length_(data, len(data)),  # typed by its UTI
+                               {"png": "public.png", "gif": "com.compuserve.gif"}[kind])
+        return
+    for tool, args in (("wl-copy", ["--type", f"image/{kind}"]), ("xclip", ["-selection", "clipboard", "-t", f"image/{kind}"])):
+        if shutil.which(tool):
+            return subprocess.run([tool, *args], input=data, check=True)
+    raise SystemExit("copying to the clipboard needs wl-copy (Wayland) or xclip (X11) on this system")
 
 
 def dedup(db):
@@ -1339,6 +1371,7 @@ def main():
     s.add_argument("--before", help="YYYY-MM-DD")
     s.add_argument("-n", type=int, default=20, help="max results (default 20)")
     s.add_argument("--open", action="store_true", help="open results in Preview")
+    s.add_argument("--copy", action="store_true", help="copy the first result's picture to the clipboard, as the image itself")
     s.add_argument("--exact", action="store_true", help="exact substring match instead of fuzzy (indexed, newest first)")
     s.add_argument("--min-score", type=int, default=80, help="fuzzy match threshold 0-100 (default 80)")
     s.add_argument("--meaning", metavar="DESCRIPTION", help="what's in the picture, e.g. 'dog in snow' (embeddings); "
@@ -1423,6 +1456,11 @@ def main():
             if len(seen[img]) > 1:
                 print("  sent " + ", ".join(f"{d} in {c} by {s} (msg {m}{', deleted' * g})" for d, c, s, _, m, g in seen[img]))
             print()
+        if a.copy:
+            if rows:
+                copy_image(file(rows[0][3]))
+            else:
+                print("nothing to copy: no results")
         if a.open and rows:
             subprocess.run(["open", *(str(file(r[3])) for r in rows)])
 

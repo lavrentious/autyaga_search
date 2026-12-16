@@ -24,6 +24,7 @@ uv run tgsearch.py search --similar ~/Downloads/meme.png  # look-alikes of any i
 uv run tgsearch.py search --msg 659070               # by exact message id (shown as "msg N" in results)
 uv run tgsearch.py search --album 568363             # all photos of the album that message belongs to
 uv run tgsearch.py search "пароль" --sort relevance  # new (default) / old / relevance
+uv run tgsearch.py search "мем" --copy              # copy the first hit's picture to the clipboard (the image itself)
 uv run --env-file .env tgsearch.py embed [--model HF_ID]  # vectors for photos missing them (sync runs this too)
 uv run tgsearch.py dedup                          # merge copies of a picture already indexed (copies -> Trash)
 uv run --env-file .env tgsearch.py repair [<id|name>...] [--missing]  # check indexed messages against Telegram (see below)
@@ -39,7 +40,9 @@ match just one (UI: "Text in the picture" / "Message text" boxes); all given mus
 default** (typos/OCR errors, score shown); `--exact` for indexed substring match; `--min-score` fuzziness knob
 (default 80; lower = looser; 3-letter fuzzy queries are noisy, use `--exact` for those). `--from`, `--chat` are
 exact substring filters; `--source telegram|vk` (repeatable; UI: source chips, none picked = all); `--after`/`--before`
-take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview. Each hit prints a message link (see below).
+take `YYYY-MM-DD`; `-n` limit (default 20); `--open` opens hits in Preview; `--copy` puts the first hit's
+picture on the clipboard as the image itself (any indexed format: sent as PNG, GIFs as they are; macOS natively,
+Linux via `wl-copy` or `xclip`). Each hit prints a message link (see below).
 
 Plain CLI text search already skips the embeddings model: no extra flag is needed when omitting `--meaning`,
 `--tags` and `--similar FILE` (`--similar ID` uses stored vectors). For the web UI, `serve --no-model` skips
